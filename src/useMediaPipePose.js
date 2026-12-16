@@ -49,13 +49,18 @@ const MIN_VISIBILITY = 0.5;
 // which this irons out.
 const POSITION_SMOOTHING = 0.25;
 
+// After this long with nobody detected, positions are cleared (once) so the
+// dot disappears and the sound fades out.
+const LOST_TIMEOUT_MS = 1000;
+
 const WASM_PATH = assetPath('/mediapipe/wasm');
 const MODEL_PATH = assetPath('/models/pose_landmarker_lite.task');
 
 /**
  * Tracks body position via the webcam and calls onPositions([{x,y}, ...])
  * with an array of positions each frame, each axis clamped to 0–100, in
- * the same format as useKinectron. In single-person mode the array has one
+ * the same format as useKinectron. An empty array means nobody has been
+ * detected for LOST_TIMEOUT_MS. In single-person mode the array has one
  * element; in multi-person mode up to two.
  *
  * Positions are smoothed frame-to-frame (see POSITION_SMOOTHING) to reduce
@@ -128,6 +133,8 @@ export function useMediaPipePose({ enabled, simulate, multiPerson, onPositions }
     // Previous frame's smoothed positions, by body index. Persists across
     // detectFrame calls within this effect run.
     let smoothedPositions = [];
+    let lastTrackedAt = 0;
+    let reportedEmpty = true;
 
     const detectFrame = () => {
       if (cancelled) return;
@@ -188,8 +195,16 @@ export function useMediaPipePose({ enabled, simulate, multiPerson, onPositions }
                 }
               : p;
           });
+          lastTrackedAt = performance.now();
+          reportedEmpty = false;
           onPositionsRef.current(smoothedPositions);
         }
+      }
+
+      if (!reportedEmpty && performance.now() - lastTrackedAt > LOST_TIMEOUT_MS) {
+        reportedEmpty = true;
+        smoothedPositions = [];
+        onPositionsRef.current([]);
       }
 
       rafId = requestAnimationFrame(detectFrame);

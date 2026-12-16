@@ -48,19 +48,25 @@ npm run build
 
 ## Configuration — `.env.local`
 
-Create a file called `.env.local` in the project root (it is git-ignored and never committed). This file controls runtime behaviour without changing any code.
+Copy `.env.example` to `.env.local` in the project root and edit it. It must be a **plain-text** file named exactly `.env.local` (not `.env.local.rtf` or `.txt`); it is git-ignored and never committed. Restart the dev server after changing it.
 
 ```
-# Which body-tracking source is active on load: 'kinect', 'webcam', or 'off'
+# Which body-tracking source is active on load: 'kinect' (default), 'webcam', or 'off'
 VITE_TRACKING_SOURCE=kinect
 
-# Use simulated Kinect data for testing without hardware (true/false)
-VITE_KINECT_SIMULATE=true
+# IP of the computer running Kinectron Server (127.0.0.1 = this computer)
+VITE_KINECTRON_IP=127.0.0.1
+
+# Which point on the body the Kinect tracks: 'pelvis' (default), 'ankles' or 'feet'
+VITE_KINECT_JOINT=pelvis
+
+# Simulated Kinect: false = real Kinect, true = wandering path, mouse = follows the mouse
+VITE_KINECT_SIMULATE=false
 
 # Use a simulated wandering path instead of the real webcam (true/false)
 VITE_WEBCAM_SIMULATE=false
 
-# Enable two-person mode — tracks up to two bodies simultaneously (true/false)
+# Track up to two bodies simultaneously (true/false)
 VITE_MULTI_PERSON=false
 ```
 
@@ -68,17 +74,20 @@ VITE_MULTI_PERSON=false
 
 | Situation | Settings |
 |---|---|
-| Local development, no tracking hardware | `VITE_TRACKING_SOURCE=kinect`, `VITE_KINECT_SIMULATE=true` |
-| Testing two-person mode | Add `VITE_MULTI_PERSON=true` |
 | Live installation with Kinect | `VITE_TRACKING_SOURCE=kinect`, `VITE_KINECT_SIMULATE=false` |
-| Live installation with webcam (Kinect backup) | `VITE_TRACKING_SOURCE=webcam` |
-| Mouse-only, no body tracking | `VITE_TRACKING_SOURCE=off` |
+| Development, no hardware | `VITE_KINECT_SIMULATE=true` |
+| Trying calibration without hardware | `VITE_KINECT_SIMULATE=mouse` (move the mouse to "walk") |
+| Testing two-person mode | Add `VITE_MULTI_PERSON=true` |
+| Webcam (Kinect backup) | `VITE_TRACKING_SOURCE=webcam` |
+| Mouse only, no body tracking | `VITE_TRACKING_SOURCE=off` |
 
-After editing `.env.local`, restart the dev server for changes to take effect.
+With no `.env.local` at all, EchoField starts with the real Kinect at `127.0.0.1`.
 
-The Radio (Kinect) and Camera (webcam) icons in the bottom-right corner toggle between sources at runtime — clicking one disables the other. `VITE_TRACKING_SOURCE` just sets which is active on load.
+The Radio (Kinect) and Camera (webcam) icons in the bottom-right corner toggle between sources at runtime — clicking one disables the other. While a body-tracking source is on, the mouse does not drive the field (so a stray mouse over the projection can't fight the tracking).
 
-> `VITE_KINECT_ON` from older `.env.local` files is still read as a fallback if `VITE_TRACKING_SOURCE` is unset (`true` → `kinect`, otherwise `off`).
+At startup the effective settings are logged to the browser console as `[EchoField] tracking config`.
+
+> `VITE_KINECT_ON` from older `.env.local` files is still read as a fallback if `VITE_TRACKING_SOURCE` is unset (`true` → `kinect`, `false` → `off`).
 
 ---
 
@@ -90,36 +99,64 @@ EchoField uses [Kinectron 1.0](https://github.com/kinectron/kinectron) with a **
 
 - A Windows machine with the Azure Kinect sensor attached
 - The Kinectron 1.0 server app running on that machine
+- EchoField served locally (`npm run dev` or `npm run build && npm run preview`). An HTTPS copy (e.g. GitHub Pages) will likely be blocked from connecting to a local Kinectron server.
 
 ### IP address
 
-Set the Kinectron server IP in `src/App.jsx` near the top of the file:
+In priority order:
 
-```js
-const KINECTRON_IP = '127.0.0.1'; // use 127.0.0.1 if Kinectron and EchoField are on the same machine
-```
+1. `?kinectron=<ip>` in the page URL, e.g. `http://localhost:5173/?kinectron=192.168.1.20`
+2. `VITE_KINECTRON_IP` in `.env.local`
+3. `127.0.0.1` (Kinectron on the same computer)
 
-### Coordinate mapping
+### Status pill
 
-The installation assumes the display is **projected onto the floor**, with the Kinect mounted at the side:
+A small status pill in the bottom-left corner shows what tracking is doing. Press **S** to show or hide it. It is shown by default in development, and it always appears when something is wrong or simulated.
 
-- Body **Z** (depth, distance from Kinect) → field **X** axis
-- Body **X** (left/right) → field **Y** axis
+| Pill says | Meaning |
+|---|---|
+| Connecting to Kinectron at … | Waiting for the server. After 5 s it turns red with a hint |
+| Can't reach Kinectron at … | The server isn't running, or the IP is wrong |
+| Connected, but no body data | Connected, but no body frames for 3 s: check the Kinect and body tracking in Kinectron |
+| Connected · nobody in view | Working; nobody in the space |
+| Tracking N · M out of bounds | Working; M people are outside the calibrated area |
+| Kinect SIMULATED | `VITE_KINECT_SIMULATE` is on: this is not real data |
 
-The camera bounds and field extents can be adjusted in `src/useKinectron.js`:
+The browser console also logs `[Kinect] first body frame` once per connection, showing which joint fields the server sends.
 
-```js
-var cameraMaxZ = 4000;  // millimeters
-var cameraMinZ = 1300;
-var cameraMinX = 0.30;  // depthX range (0.0–1.0)
-var cameraMaxX = 0.65;
-```
+When nobody has been tracked for 1 s, the tracking dot disappears and the sound fades out.
 
-### Startup order
+### Calibration: stand on the targets
 
-1. Start the Kinectron server app on the Windows machine
-2. Open EchoField in a browser
-3. Click the **Radio icon** (bottom right) to enable Kinect input
+Calibration maps the Kinect's floor coordinates (`cameraX`, `cameraZ`, in mm) to the projected field. It handles any Kinect position, rotation, mirroring or keystone, so there are no bounds to edit by hand.
+
+1. With Kinect tracking on, press **C** (or click the Crosshair icon). The field dims and shows a target near the top-left corner, plus live Kinect readings.
+2. Stand on the target and hold still. A ring fills over 2 s, then it captures with a chime. (A helper at the laptop can press **Space** to capture instead.)
+3. Walk to each of the next three corner targets and repeat. Only one person should be in the space.
+4. After the fourth corner the calibration is saved and applied. A centre target appears: stand on it to check, and the panel reports the error in cm. Under about 20 cm is good.
+5. Press **Enter** to close.
+
+Other keys while calibrating: **Backspace** redo the previous target · **R** clear the saved calibration and start over · **E** copy the calibration as JSON · **Esc** close.
+
+Calibrate with the same `VITE_KINECT_JOINT` you will use in the show.
+
+Where calibration is stored, highest priority first:
+
+1. The browser's localStorage on this computer (saved automatically). This is per browser and per address, so `localhost:5173` (dev) and `localhost:4173` (preview) keep separate copies.
+2. `src/kinect-calibration.json`, committed to the repo. To make a calibration permanent, press **E** and paste the JSON into this file (replacing `null`), then commit it.
+3. Neither: the legacy bounds in `src/useKinectron.js` (`cameraMinZ`/`cameraMaxZ` in mm and `cameraMinX`/`cameraMaxX` in depthX, with the Kinect at the left edge of the projection).
+
+### Day-of checklist
+
+1. Install Node 20+; `git pull`; `npm install`.
+2. Copy `.env.example` to `.env.local` and check `VITE_KINECT_SIMULATE=false`.
+3. Start Kinectron Server; confirm it shows a skeleton; note its IP.
+4. `npm run dev`; open Chrome; move the window to the projector; press F11.
+5. Click the page once (browsers only allow audio after a click).
+6. Check the status pill: Connected, not SIMULATED.
+7. Press **C** and calibrate. Walk the edges: the dot should stay under you.
+8. Leave the space: the dot clears and the sound fades.
+9. Press **E** and commit the calibration JSON to `src/kinect-calibration.json`.
 
 ---
 
@@ -138,47 +175,24 @@ If the Kinect/Kinectron setup is unavailable, EchoField can track body position 
 2. Click the **Camera icon** (bottom right) to enable webcam tracking — this also opens a small calibration preview
 3. Allow camera access when prompted
 
-Only one tracking source is active at a time — enabling the webcam disables the Kinect, and vice versa.
+Only one tracking source is active at a time — enabling the webcam disables the Kinect, and vice versa. MediaPipe and the camera only load when webcam tracking is selected.
 
 ### Coordinate mapping & calibration
 
-Like the Kinect setup, this assumes the display is **projected onto the floor**, with the webcam mounted to one side with a view across the floor area (the same general placement as the Kinect).
+The webcam faces horizontally across the floor area, e.g. an open laptop at one edge of the space, facing in.
 
-- Camera image **Y** (up/down in frame) → field **X** axis (near/far — lower in frame = closer to the camera)
-- Camera image **X** (left/right in frame) → field **Y** axis (left/right)
+- **Left/right:** the hip midpoint's horizontal position in the image, between `camMinX` and `camMaxX`.
+- **Near/far:** estimated from torso height (shoulder-to-hip distance in the image), which shrinks with distance, between `camFarTorso` (far edge) and `camNearTorso` (near edge).
+- **Arm raise:** raising both wrists above the hips pushes the position toward the bottom of the field.
+- Positions are clamped to the field and smoothed. Bodies without visible hips and shoulders are skipped.
 
-The tracked point is normally the midpoint between the left and right hip landmarks. If the hips aren't visible — e.g. someone standing close enough to the camera that only their feet are in frame — tracking falls back to the midpoint between the left and right ankle landmarks instead.
+To calibrate (do this with only one person in frame):
 
-Calibration bounds are set in `src/useMediaPipePose.js`:
-
-```js
-// Image X (left/right in frame) -> field Y
-export const camMinX = 0.15;
-export const camMaxX = 0.85;
-
-// Image Y (up/down in frame) -> field X (near/far)
-export const camNearY = 0.95; // lower in frame = nearer the camera
-export const camFarY = 0.30;  // higher in frame = farther from the camera
-
-// Foot-tracking fallback (used when hips are out of frame)
-export const camMinXFeet = camMinX;
-export const camMaxXFeet = camMaxX;
-export const camNearYFeet = 1.0;
-export const camFarYFeet = 0.55;
-```
-
-Feet sit lower in the frame than hips for the same floor position, so the foot fallback needs its own Y calibration (`camNearYFeet`/`camFarYFeet`) — the X bounds are usually fine to share with the hip calibration.
-
-To calibrate for a room:
-
-1. Enable webcam tracking (Camera icon) — the calibration preview opens automatically
-2. Stand at each corner of the floor-projection area where your **hips** are visible to the camera
-3. Watch the green dot and adjust `camMinX`/`camMaxX`/`camNearY`/`camFarY` so the green dashed rectangle matches those corners
-4. Then move to the area close to the camera where only your **feet** are visible (hips out of frame)
-5. Watch the amber dot and adjust `camMinXFeet`/`camMaxXFeet`/`camNearYFeet`/`camFarYFeet` so the amber dashed rectangle matches the near corners of the floor area
-6. The **Crosshair icon** (bottom right, only visible while webcam tracking is active) toggles the calibration preview on/off at any time
-
-A person is only reported as a tracked position while their hip-center (or, as a fallback, ankle-center) falls inside the corresponding calibrated rectangle — standing outside both (e.g., off to the side, out of frame) produces no position, same as the Kinect's out-of-bounds behavior.
+1. Enable webcam tracking. The **Webcam Calibration** preview opens (the **Crosshair icon** toggles it).
+2. Stand at the edge of the floor area that should be the left of the projection; write down the `left/right` number. Repeat at the right edge.
+3. Stand at the nearest realistic spot; write down the `near/far` number. Repeat at the farthest spot.
+4. In `src/useMediaPipePose.js`, set `camMinX` (left), `camMaxX` (right), `camNearTorso` (near) and `camFarTorso` (far). With `npm run dev` running, the page reloads on save.
+5. Walk around to check. If an axis feels reversed or cramped, redo that axis.
 
 ### Assets
 
@@ -329,7 +343,7 @@ When `VITE_MULTI_PERSON=true`:
 - If two people stand on the same sound, their gain contributions add together (louder)
 - Two tracking cursor dots appear on the field
 - Both active sound descriptions are shown stacked vertically
-- The simulation generates two independent wandering paths for testing
+- The simulation (`VITE_KINECT_SIMULATE=true`) generates two independent wandering paths for testing
 
 ---
 
@@ -348,7 +362,10 @@ src/
   colorWords.js     ← word-to-color dictionary for the algorithmic color picker
   samplePalettes.js ← pre-loaded palettes available in the Library
   soundLibrary.js   ← manifest of available sounds for the participant picker
-  useKinectron.js   ← Kinect integration hook (real + simulated)
+  useKinectron.js   ← Kinect integration hook (real + simulated), joint choice, status
+  kinectCalibration.js ← 4-point floor-to-field calibration maths, save/load
+  KinectCalibrationOverlay.jsx ← status pill and stand-on-the-targets calibration UI
+  kinect-calibration.json ← committed default calibration (null until one is pasted in)
   useMediaPipePose.js ← webcam body-tracking hook (real + simulated)
   main.jsx          ← React entry point
 ```

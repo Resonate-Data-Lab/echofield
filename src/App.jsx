@@ -1,27 +1,53 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Plus, Archive, RefreshCw, Volume2, Info, X, Music, Disc, BookOpen, ArrowLeft, Hash, Radio, Camera, Crosshair, Download } from 'lucide-react';
 import { analyzeDescription } from './colorWords';
-import { useKinectron } from './useKinectron';
+import { useKinectron, TRACKED_JOINT } from './useKinectron';
+import { loadCalibration, saveCalibration, clearSavedCalibration } from './kinectCalibration';
+import { KinectCalibration, TrackingStatus } from './KinectCalibrationOverlay';
 import { useMediaPipePose, camMinX, camMaxX, camNearTorso, camFarTorso } from './useMediaPipePose';
 import samplePalettes from './samplePalettes';
 import SOUND_LIBRARY from './soundLibrary';
 import { assetPath } from './assetPath';
 
-// IP address of the computer running the Kinectron 1.0 server.
-// Please refer to Kinectron 1.0 server to read your IP address.
-const KINECTRON_IP = '10.33.6.192';
+// IP address of the computer running the Kinectron 1.0 server (shown in the
+// Kinectron Server app). Priority: ?kinectron=<ip> in the page URL, then
+// VITE_KINECTRON_IP in .env.local, then 127.0.0.1 (same machine).
+const KINECTRON_IP =
+  new URLSearchParams(window.location.search).get('kinectron') ||
+  import.meta.env.VITE_KINECTRON_IP ||
+  '127.0.0.1';
+
+// Simulated tracking for testing without hardware.
+// VITE_KINECT_SIMULATE: 'true' (wandering path), 'mouse' (a simulated body
+// follows the mouse; use it to try calibration), anything else = real Kinect.
+const KINECT_SIMULATE = (() => {
+  const v = import.meta.env.VITE_KINECT_SIMULATE;
+  if (v === 'mouse') return 'mouse';
+  return v === 'true';
+})();
+const WEBCAM_SIMULATE = import.meta.env.VITE_WEBCAM_SIMULATE === 'true';
 
 // Enable two-person mode via VITE_MULTI_PERSON=true in .env.local
 const MULTI_PERSON = import.meta.env.VITE_MULTI_PERSON === 'true';
 
 // Which body-tracking source is active on load: 'kinect', 'webcam', or 'off'.
 // Set via VITE_TRACKING_SOURCE in .env.local. Falls back to the older
-// VITE_KINECT_ON flag for backwards compatibility.
+// VITE_KINECT_ON flag, then to 'kinect' (the default on this branch).
 const INITIAL_TRACKING_SOURCE = (() => {
   const configured = import.meta.env.VITE_TRACKING_SOURCE;
   if (configured === 'kinect' || configured === 'webcam' || configured === 'off') return configured;
-  return import.meta.env.VITE_KINECT_ON === 'true' ? 'kinect' : 'off';
+  if (import.meta.env.VITE_KINECT_ON !== undefined) return import.meta.env.VITE_KINECT_ON === 'true' ? 'kinect' : 'off';
+  return 'kinect';
 })();
+
+console.info('[EchoField] tracking config', {
+  source: INITIAL_TRACKING_SOURCE,
+  kinectronIp: KINECTRON_IP,
+  kinectSimulate: KINECT_SIMULATE,
+  kinectJoint: TRACKED_JOINT,
+  webcamSimulate: WEBCAM_SIMULATE,
+  multiPerson: MULTI_PERSON,
+});
 
 /**
  * ==========================================
@@ -676,7 +702,7 @@ const AboutOverlay = ({ isOpen, onClose, variant = 'studio' }) => {
               <li className="flex items-center space-x-2"><BookOpen size={14} className="flex-shrink-0" /><span>Revisit saved compositions in the palette Library</span></li>
               <li className="flex items-center space-x-2"><Radio size={14} className="flex-shrink-0" /><span>Toggle Kinect body tracking</span></li>
               <li className="flex items-center space-x-2"><Camera size={14} className="flex-shrink-0" /><span>Toggle webcam body tracking</span></li>
-              <li className="flex items-center space-x-2"><Crosshair size={14} className="flex-shrink-0" /><span>Show/hide webcam calibration preview</span></li>
+              <li className="flex items-center space-x-2"><Crosshair size={14} className="flex-shrink-0" /><span>Calibrate tracking (Kinect: stand on the targets; webcam: preview)</span></li>
             </ul>
           </div>
         ) : (
@@ -884,28 +910,52 @@ const StudioApp = () => {
   const [trackingSource, setTrackingSource] = useState(INITIAL_TRACKING_SOURCE);
   const [trackingPositions, setTrackingPositions] = useState([]);
   const [showCalibration, setShowCalibration] = useState(false);
+  const [isKinectCalibrating, setKinectCalibrating] = useState(false);
+  const [kinectCalibration, setKinectCalibration] = useState(() => loadCalibration());
+  const [showStatus, setShowStatus] = useState(import.meta.env.DEV);
+  // Field position (0–100) the simulated Kinect body follows when
+  // VITE_KINECT_SIMULATE=mouse.
+  const simPointerRef = useRef(null);
 
   const activeNodes = viewedPalette ? viewedPalette.nodes : currentPalette;
   const containerRef = useRef(null);
-  const { initAudio, updateMixing, updateMixingMulti, fadeOut, activeNodeId, activeNodeIds } = useAudioField(activeNodes, !isModalOpen && !isLibraryOpen && !isArchiveModalOpen);
+  const { initAudio, updateMixing, updateMixingMulti, fadeOut, activeNodeId, activeNodeIds } = useAudioField(activeNodes, !isModalOpen && !isLibraryOpen && !isArchiveModalOpen && !isKinectCalibrating);
 
   const coverage = useMemo(() => {
     const maxNodes = 12;
     return Math.min(100, Math.round((currentPalette.length / maxNodes) * 100));
   }, [currentPalette]);
 
+  // The mouse drives the field only when body tracking is off, so a stray
+  // mouse over the projected window can't fight the Kinect. With
+  // VITE_KINECT_SIMULATE=mouse it moves the simulated body instead.
   const handleMouseMove = (e) => {
     if (!containerRef.current) return;
     const rect = containerRef.current.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
+    if (trackingSource === 'kinect' && KINECT_SIMULATE === 'mouse') {
+      simPointerRef.current = { x: (x / rect.width) * 100, y: (y / rect.height) * 100 };
+      return;
+    }
+    if (trackingSource !== 'off') return;
     updateMixing(x, y, rect.width, rect.height);
+  };
+
+  const handleMouseLeave = () => {
+    simPointerRef.current = null;
+    if (trackingSource === 'off') fadeOut();
   };
 
   const handleTrackingPositions = useCallback((positions) => {
     if (!containerRef.current) return;
-    const { width, height } = containerRef.current.getBoundingClientRect();
     setTrackingPositions(positions);
+    // Nobody tracked: hide the dot and fade the sound out.
+    if (positions.length === 0) {
+      fadeOut();
+      return;
+    }
+    const { width, height } = containerRef.current.getBoundingClientRect();
     initAudio();
     if (MULTI_PERSON) {
       updateMixingMulti(
@@ -916,7 +966,7 @@ const StudioApp = () => {
       const p = positions[0];
       if (p) updateMixing((p.x / 100) * width, (p.y / 100) * height, width, height);
     }
-  }, [updateMixing, updateMixingMulti, initAudio]);
+  }, [updateMixing, updateMixingMulti, initAudio, fadeOut]);
 
   const toggleTrackingSource = (source) => {
     setTrackingSource(prev => {
@@ -924,23 +974,55 @@ const StudioApp = () => {
       // Auto-show the calibration preview when webcam tracking turns on,
       // so setup/errors are visible immediately; hide it otherwise.
       setShowCalibration(next === 'webcam');
+      if (next !== 'kinect') setKinectCalibrating(false);
       return next;
     });
     // Clear stale dots from the previous source.
     setTrackingPositions([]);
+    fadeOut();
   };
 
-  useKinectron({
+  const { status: kinectStatus, bodies: kinectBodies } = useKinectron({
     ip: KINECTRON_IP,
     enabled: trackingSource === 'kinect',
-    simulate: import.meta.env.VITE_KINECT_SIMULATE === 'true',
+    simulate: KINECT_SIMULATE,
     multiPerson: MULTI_PERSON,
+    calibration: kinectCalibration,
+    simPointerRef,
     onPositions: handleTrackingPositions,
   });
 
+  const openKinectCalibration = useCallback(() => {
+    fadeOut();
+    setKinectCalibrating(true);
+  }, [fadeOut]);
+  const closeKinectCalibration = useCallback(() => setKinectCalibrating(false), []);
+  const saveKinectCalibration = useCallback((cal) => {
+    saveCalibration(cal);
+    setKinectCalibration({ ...cal, source: 'saved on this computer' });
+  }, []);
+  const resetKinectCalibration = useCallback(() => {
+    clearSavedCalibration();
+    setKinectCalibration(loadCalibration());
+  }, []);
+
+  // Keyboard shortcuts: S toggles the status pill; C opens Kinect calibration
+  // (the calibration overlay handles its own keys while open).
+  useEffect(() => {
+    const onKey = (e) => {
+      if (e.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isKinectCalibrating) return;
+      if (e.key === 's' || e.key === 'S') setShowStatus(v => !v);
+      if ((e.key === 'c' || e.key === 'C') && trackingSource === 'kinect') openKinectCalibration();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [isKinectCalibrating, trackingSource, openKinectCalibration]);
+
   const { stream: webcamStream, rawPositions: webcamRawPositions, error: webcamError } = useMediaPipePose({
     enabled: trackingSource === 'webcam',
-    simulate: import.meta.env.VITE_WEBCAM_SIMULATE === 'true',
+    simulate: WEBCAM_SIMULATE,
     multiPerson: MULTI_PERSON,
     onPositions: handleTrackingPositions,
   });
@@ -987,7 +1069,7 @@ const StudioApp = () => {
     <div 
       className="w-full h-screen bg-neutral-900 text-neutral-200 overflow-hidden font-sans select-none relative"
       onMouseMove={handleMouseMove}
-      onMouseLeave={fadeOut}
+      onMouseLeave={handleMouseLeave}
       onClick={initAudio} 
     >
       <div ref={containerRef} className="absolute inset-0 z-0">
@@ -1155,6 +1237,16 @@ const StudioApp = () => {
             </button>
           )}
 
+          {trackingSource === 'kinect' && (
+            <button
+              onClick={openKinectCalibration}
+              className="w-12 h-12 rounded-full backdrop-blur-sm border flex items-center justify-center transition-all outline-none bg-black/20 border-white/10 text-neutral-400 hover:bg-white/10 hover:text-white"
+              title="Calibrate Kinect (C)"
+            >
+              <Crosshair size={20} />
+            </button>
+          )}
+
           <button
             onClick={() => toggleTrackingSource('kinect')}
             className={`w-12 h-12 rounded-full backdrop-blur-sm border flex items-center justify-center transition-all outline-none ${
@@ -1198,6 +1290,25 @@ const StudioApp = () => {
           )}
         </div>
       </div>
+
+      <TrackingStatus
+        trackingSource={trackingSource}
+        kinectStatus={kinectStatus}
+        webcam={{ simulate: WEBCAM_SIMULATE, error: webcamError, rawPositions: webcamRawPositions }}
+        calibration={kinectCalibration}
+        visible={showStatus}
+      />
+
+      {trackingSource === 'kinect' && isKinectCalibrating && (
+        <KinectCalibration
+          bodies={kinectBodies}
+          status={kinectStatus}
+          calibration={kinectCalibration}
+          onSave={saveKinectCalibration}
+          onReset={resetKinectCalibration}
+          onClose={closeKinectCalibration}
+        />
+      )}
 
       {trackingSource === 'webcam' && showCalibration && (
         <WebcamPreview
